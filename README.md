@@ -1,693 +1,474 @@
-# Court Booking Service - Backend
+# Court Booking Service
 
-A high-performance backend for managing physical sports venues, courts, reservations, and bookings built with **Python 3.11+**, **FastAPI**, **SQLAlchemy 2.0**, and **PostgreSQL 15**.
+A backend reservation and booking management system for a community sports club operating multiple courts across multiple venues. Built with **Python 3.11+**, **FastAPI**, **SQLAlchemy 2.0**, **Alembic**, and **PostgreSQL 15+**.
 
----
-
-## 🏛 Layered Architecture
-
-The application strictly follows a clean layered architecture:
-
-```
-Backend/app/
-├── models/                     # SQLAlchemy 2.0 Declarative Models
-│   ├── venue.py                # Venue model (table: venues)
-│   ├── court.py                # Court model (table: courts)
-│   ├── reservations.py         # Reservation model (table: reservations)
-│   └── user.py                 # User model (table: users)
-│
-├── schemas/                    # Pydantic v2 Request & Response Schemas
-│   ├── venue.py                # VenueCreate, VenueUpdate, VenueResponse
-│   ├── court.py                # CourtCreate, CourtUpdate, CourtResponse, CourtDetailResponse
-│   ├── auth.py                 # Token, UserLogin, UserPublic, AuthResponse
-│   └── user.py                 # UserRegister
-│
-├── repositories/               # Database Persistence & Query Layer
-│   ├── venue_repository.py     # Venue CRUD & reservation dependency checks
-│   └── court_repository.py     # Court CRUD & reservation dependency checks
-│
-├── services/                   # Business Logic & Validation Layer
-│   ├── venue_service.py        # Venue business logic & validations
-│   └── court_service.py        # Court business logic & validations
-│
-├── routers/                    # FastAPI API Endpoints
-│   ├── venue.py                # Venue REST endpoints (/api/v1/venues)
-│   └── court.py                # Court REST endpoints (/api/v1/courts)
-│
-├── auth/                       # Authentication & Authorization
-│   ├── router.py               # Auth endpoints (/api/v1/auth)
-│   └── dependencies.py         # get_current_user, require_role, require_roles
-│
-├── core/
-│   ├── db.py                   # SQLAlchemy engine, session maker, get_db
-│   ├── config.py               # Environment configuration
-│   └── security.py             # Password hashing (bcrypt) & JWT issuance
-│
-├── database/
-│   └── connection.py           # Database connection re-exports
-│
-└── main.py                     # FastAPI application entrypoint & router registry
-```
+The service provides JWT authentication, role-based access control, venue and court management, peak/off-peak pricing, two-step hold-and-confirm reservations, PostgreSQL GiST double-booking prevention, member active booking limits, idempotent payment and refund processing, weekly recurring bookings, and staff court utilization reporting.
 
 ---
 
-## 🔐 Authorization & Role-Based Access Control (RBAC)
+## Table of Contents
 
-The system supports three user roles:
-- **`ADMIN`**: Full administrative management. Can create, update, deactivate, and view venues and courts.
-- **`STAFF`**: Facility staff. Can view venues and courts, but cannot create, update, or deactivate them.
-- **`MEMBER`**: Regular sports club member. Can view active venues and courts, but cannot view inactive facilities or manage them.
-- **Unauthenticated**: Returns `401 Unauthorized`.
+- [Architecture & Project Structure](#architecture--project-structure)
+- [Tech Stack & Requirements](#tech-stack--requirements)
+- [Getting Started](#getting-started)
+  - [Environment Variables](#environment-variables)
+  - [Database Setup & Migrations](#database-setup--migrations)
+  - [Running the Server](#running-the-server)
+  - [Development Seeding Scripts](#development-seeding-scripts)
+- [Authentication & RBAC](#authentication--rbac)
+- [Core Domain & Concurrency Design](#core-domain--concurrency-design)
+  - [Database Tables](#database-tables)
+  - [Double-Booking Prevention](#double-booking-prevention)
+  - [Member Booking Limit (Max 3)](#member-booking-limit-max-3)
+  - [Idempotency & Transaction Safety](#idempotency--transaction-safety)
+- [Modules & API Reference](#modules--api-reference)
+  - [1. Authentication (`/api/v1/auth`)](#1-authentication-apiv1auth)
+  - [2. Venues (`/api/v1/venues`)](#2-venues-apiv1venues)
+  - [3. Courts & Availability (`/api/v1/courts`, `/courts`)](#3-courts--availability-apiv1courts-courts)
+  - [4. Peak & Off-Peak Pricing (`/pricing-rules`, `/pricing/preview`)](#4-peak--off-peak-pricing-pricing-rules-pricingpreview)
+  - [5. Temporary Holds & Confirmation (`/holds`)](#5-temporary-holds--confirmation-holds)
+  - [6. Bookings & Cancellations / Refunds (`/bookings`)](#6-bookings--cancellations--refunds-bookings)
+  - [7. Member Booking Limits (`/members`)](#7-member-booking-limits-members)
+  - [8. Payments & Webhooks (`/payments`)](#8-payments--webhooks-payments)
+  - [9. Weekly Recurring Bookings (`/recurring-bookings`)](#9-weekly-recurring-bookings-recurring-bookings)
+  - [10. Staff Utilization Reports (`/staff/reports`)](#10-staff-utilization-reports-staffreports)
+- [Payment Provider Abstraction](#payment-provider-abstraction)
+- [Hold Expiration Worker](#hold-expiration-worker)
+- [Testing & Code Quality](#testing--code-quality)
+- [Interactive API Documentation](#interactive-api-documentation)
+
+---
+
+## Architecture & Project Structure
+
+The backend follows a layered architecture separating HTTP routing, request/response validation, business logic, database access, and external payment provider integrations:
+
+```text
+Court-booking-service/
+├── README.md
+├── scripts/                          # Repo-root wrappers for dev seeding scripts
+│   ├── create_admin.py
+│   └── create_staff.py
+└── Backend/
+    ├── alembic/                      # Alembic migration environment & revisions
+    │   └── versions/
+    │       ├── fe107379e541_add_hold_fields_and_constraints.py
+    │       ├── 90702aa288f3_add_pricing_rule_is_active_and_relax_.py
+    │       └── a305ff6e6967_create_refunds_table.py
+    ├── alembic.ini
+    ├── Design.md                     # Original system design specification
+    ├── pyproject.toml                # Ruff configuration
+    ├── pytest.ini                    # Pytest configuration
+    ├── scripts/                      # Development-only ADMIN/STAFF seeding utilities
+    │   ├── create_admin.py
+    │   ├── create_staff.py
+    │   └── seed_user.py
+    ├── app/
+    │   ├── main.py                   # FastAPI app initialization, exception handlers, router mounting
+    │   ├── requirement.txt           # Python dependencies
+    │   ├── auth/
+    │   │   ├── dependencies.py       # get_current_user, require_role, require_roles
+    │   │   └── router.py             # /api/v1/auth endpoints
+    │   ├── core/
+    │   │   ├── config.py             # Environment loading (DATABASE_URL, PORT, HOLD_DURATION_MINUTES)
+    │   │   ├── db.py                 # SQLAlchemy engine, SessionLocal, Base, get_db
+    │   │   └── security.py           # bcrypt hashing & HS256 JWT creation
+    │   ├── database/
+    │   │   └── connection.py         # Database connection re-exports
+    │   ├── models/                   # SQLAlchemy 2.0 ORM models
+    │   │   ├── user.py
+    │   │   ├── venue.py
+    │   │   ├── court.py
+    │   │   ├── reservations.py
+    │   │   ├── hold.py
+    │   │   ├── booking.py
+    │   │   ├── payment.py
+    │   │   ├── refund.py
+    │   │   ├── pricing_rules.py
+    │   │   ├── recurring_series.py
+    │   │   ├── booking_ocurrences.py
+    │   │   └── idempotency.py
+    │   ├── schemas/                  # Pydantic v2 schemas
+    │   ├── repositories/             # Persistence & query helpers
+    │   ├── services/                 # Core business logic & transaction orchestration
+    │   ├── routers/                  # FastAPI route handlers
+    │   ├── providers/                # Payment provider interface & mock implementation
+    │   │   ├── base.py
+    │   │   └── mock_payment_provider.py
+    │   └── workers/
+    │       └── hold_expiration.py    # Stale hold expiration helper
+    └── tests/
+        ├── conftest.py               # Transactional savepoint fixtures & TestClient setup
+        ├── unit/                     # 18 unit test modules
+        ├── integration/              # 12 API integration test modules
+        ├── concurrency/              # 5 multi-threaded PostgreSQL concurrency test suites
+        └── transactions/             # 2 transaction rollback & atomicity test suites
+```
+
+---
+
+## Tech Stack & Requirements
+
+- **Language:** Python 3.11+
+- **Web Framework:** FastAPI (`fastapi[standard]`)
+- **ORM & Migrations:** SQLAlchemy 2.0, Alembic, `psycopg[binary]`
+- **Database:** PostgreSQL 15+ (uses `gen_random_uuid()`, `tstzrange`, and `btree_gist` exclusion constraints)
+- **Validation:** Pydantic v2 (`pydantic`, `pydantic-settings`, `email-validator`)
+- **Security:** `python-jose[cryptography]` (HS256 JWT), `passlib[bcrypt]` (`bcrypt<5`)
+- **Testing & Tooling:** `pytest`, `pytest-asyncio`, `httpx`, `ruff`, `mypy`
+
+---
+
+## Getting Started
+
+### Environment Variables
+
+Create `Backend/.env` (or export variables in your shell):
+
+| Variable | Required | Default | Description |
+|---|:---:|---|---|
+| `DATABASE_URL` | Yes | — | PostgreSQL connection string (e.g. `postgresql://postgres:password@localhost:5432/court_booking_service`) |
+| `JWT_SECRET` | Yes | — | Secret key used to sign and verify HS256 JWT tokens |
+| `PORT` | No | `8000` | Application server port |
+| `HOLD_DURATION_MINUTES` | No | `10` | Lifetime of temporary court holds in minutes |
+| `TEST_DATABASE_URL` | Tests | `postgresql://postgres:123456@localhost:5432/court_booking_service_test_db` | PostgreSQL database URL used by `pytest` |
+| `ENVIRONMENT` / `APP_ENV` / `ENV` | No | — | Set to `prod` or `production` in production to disable dev seeding scripts |
+
+### Database Setup & Migrations
+
+Ensure PostgreSQL is running and the `btree_gist` extension is permitted on your target database. Run Alembic migrations from `Backend/`:
+
+```bash
+cd Backend
+alembic upgrade head
+```
+
+Applied migrations (`Backend/alembic/versions/`):
+1. `fe107379e541` — Enables `btree_gist`, adds `court_id`/`start_time`/`end_time` to `holds`, configures `holds_court_id_tstzrange_excl` and `bookings_court_id_tstzrange_excl` GiST exclusion constraints.
+2. `90702aa288f3` — Adds `pricing_rules.is_active` with `idx_pricing_rules_active` and relaxes `pricing_rules_check` to `start_time != end_time` for overnight rules.
+3. `a305ff6e6967` — Creates the `refunds` table with status/amount check constraints, unique `idempotency_key`, and partial unique index `idx_refunds_booking_payment_success`.
+
+### Running the Server
+
+```bash
+cd Backend
+.venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+### Development Seeding Scripts
+
+`ADMIN` and `STAFF` accounts cannot be self-registered through `/api/v1/auth/register`. In non-production environments, use the CLI seeding scripts (which prompt securely for passwords via `getpass` when `--password` is omitted):
+
+```bash
+# From repository root or Backend/
+python scripts/create_admin.py
+python scripts/create_staff.py
+
+# Non-interactive example
+python Backend/scripts/create_admin.py --name "Admin User" --email "admin@example.com" --password "securePass123!"
+```
+
+> **Production Safety:** `Backend/scripts/seed_user.py` checks `ENVIRONMENT`, `APP_ENV`, and `ENV` and refuses to execute if any equals `prod` or `production`.
+
+---
+
+## Authentication & RBAC
+
+Authentication uses stateless **HS256 JWT Bearer tokens** (`ACCESS_TOKEN_EXPIRE_MINUTES = 60`) containing `sub` (user UUID) and `role`. Passwords are hashed with `bcrypt` and limited to 72 UTF-8 bytes (`min_length=8` on registration).
+
+The system defines three roles:
+- **`MEMBER`**: Can browse active venues/courts, check availability, preview pricing, manage their own holds, confirm/cancel bookings, create/manage recurring bookings, and inspect their booking limit and own payments/refunds.
+- **`STAFF`**: Can view all venues/courts (including inactive), create venues, view other users' bookings/payments/refunds/recurring series, cancel bookings/series, and view weekly utilization reports.
+- **`ADMIN`**: Full access across venues, courts, pricing rules, bookings, payments, refunds, recurring series, and staff utilization reports.
 
 ### Permissions Matrix
 
-| Endpoint | Method | MEMBER | STAFF | ADMIN |
-|---|---|:---:|:---:|:---:|
-| `/api/v1/venues` | POST | ❌ 403 | ❌ 403 | ✅ 201 |
-| `/api/v1/venues` | GET | ✅ (Active only) | ✅ (All) | ✅ (All) |
-| `/api/v1/venues/{id}` | GET | ✅ (Active only) | ✅ (All) | ✅ (All) |
-| `/api/v1/venues/{id}` | PATCH | ❌ 403 | ❌ 403 | ✅ 200 |
-| `/api/v1/venues/{id}` | DELETE | ❌ 403 | ❌ 403 | ✅ 204 |
-| `/api/v1/courts` | POST | ❌ 403 | ❌ 403 | ✅ 201 |
-| `/api/v1/courts` | GET | ✅ (Active only) | ✅ (All) | ✅ (All) |
-| `/api/v1/courts/{id}` | GET | ✅ (Active only) | ✅ (All) | ✅ (All) |
-| `/api/v1/courts/{id}` | PATCH | ❌ 403 | ❌ 403 | ✅ 200 |
-| `/api/v1/courts/{id}` | DELETE | ❌ 403 | ❌ 403 | ✅ 204 |
+| Resource / Action | Unauthenticated | MEMBER | STAFF | ADMIN |
+|---|:---:|:---:|:---:|:---:|
+| Register / Login (`/api/v1/auth/*`) | ✅ | ✅ | ✅ | ✅ |
+| View active venues & courts | ❌ 401 | ✅ | ✅ | ✅ |
+| View inactive venues & courts (`active_only=false`) | ❌ 401 | ❌ (Forced active only) | ✅ | ✅ |
+| Create venue (`POST /api/v1/venues`) | ❌ 401 | ❌ 403 | ✅ | ✅ |
+| Update / deactivate venue | ❌ 401 | ❌ 403 | ❌ 403 | ✅ |
+| Create / update / deactivate court | ❌ 401 | ❌ 403 | ❌ 403 | ✅ |
+| Check court availability (`GET .../availability`) | ✅ (Public) | ✅ | ✅ | ✅ |
+| View pricing rules / preview pricing | ❌ 401 | ✅ | ✅ | ✅ |
+| Create / update / delete pricing rules | ❌ 401 | ❌ 403 | ❌ 403 | ✅ |
+| Create / view / confirm / cancel own holds | ❌ 401 | ✅ (Own only) | ✅ (Own only) | ✅ (Own only) |
+| View / cancel / refund booking | ❌ 401 | ✅ (Own only) | ✅ (Any) | ✅ (Any) |
+| View / cancel recurring series & occurrences | ❌ 401 | ✅ (Own only) | ✅ (Any) | ✅ (Any) |
+| View payment by ID or reference | ❌ 401 | ✅ (Own only) | ✅ (Any) | ✅ (Any) |
+| Payment webhook (`POST /payments/webhook`) | ✅ (Signature verified) | — | — | — |
+| Weekly utilization report (`GET /staff/reports/utilization`) | ❌ 401 | ❌ 403 | ✅ | ✅ |
 
 ---
 
-## 🏟 Venue Management Endpoints
+## Core Domain & Concurrency Design
 
-All venue endpoints are prefixed with `/api/v1/venues`.
+### Database Tables
 
-### 1. Create Venue
-- **Endpoint**: `POST /api/v1/venues`
-- **Authorization**: `ADMIN` only
-- **Validation**:
-  - `name`: Non-empty string (max 100 chars).
-  - `address`: Optional string (max 255 chars).
-  - `timezone`: Valid IANA timezone string (e.g. `"Africa/Addis_Ababa"`).
-  - `opening_time`: Daily opening time (`HH:MM:SS`).
-  - `closing_time`: Daily closing time (`HH:MM:SS`). Must be strictly later than `opening_time`.
-- **Request Body**:
-```json
-{
-  "name": "Bole Sports Club",
-  "address": "Bole Medhanialem, Addis Ababa",
-  "timezone": "Africa/Addis_Ababa",
-  "opening_time": "06:00:00",
-  "closing_time": "22:00:00"
-}
-```
-- **Response** (`201 Created`):
-```json
-{
-  "id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "name": "Bole Sports Club",
-  "address": "Bole Medhanialem, Addis Ababa",
-  "timezone": "Africa/Addis_Ababa",
-  "opening_time": "06:00:00",
-  "closing_time": "22:00:00",
-  "is_active": true,
-  "created_at": "2026-11-14T01:00:00Z"
-}
-```
-
-### 2. Get All Venues
-- **Endpoint**: `GET /api/v1/venues`
-- **Authorization**: `ADMIN`, `STAFF`, `MEMBER`
-- **Query Parameters**:
-  - `active_only` (bool, default `true`): When called by Staff/Admin, allows viewing inactive venues if set to `false`. Members always only see active venues.
-- **Response** (`200 OK`):
-```json
-[
-  {
-    "id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-    "name": "Bole Sports Club",
-    "address": "Bole Medhanialem, Addis Ababa",
-    "timezone": "Africa/Addis_Ababa",
-    "opening_time": "06:00:00",
-    "closing_time": "22:00:00",
-    "is_active": true,
-    "created_at": "2026-11-14T01:00:00Z"
-  }
-]
-```
-
-### 3. Get Venue by ID
-- **Endpoint**: `GET /api/v1/venues/{venue_id}`
-- **Authorization**: `ADMIN`, `STAFF`, `MEMBER`
-- **Response** (`200 OK`):
-```json
-{
-  "id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "name": "Bole Sports Club",
-  "address": "Bole Medhanialem, Addis Ababa",
-  "timezone": "Africa/Addis_Ababa",
-  "opening_time": "06:00:00",
-  "closing_time": "22:00:00",
-  "is_active": true,
-  "created_at": "2026-11-14T01:00:00Z"
-}
-```
-- **Error**: `404 Not Found` if venue does not exist or if an inactive venue is queried by a Member.
-
-### 4. Update Venue
-- **Endpoint**: `PATCH /api/v1/venues/{venue_id}`
-- **Authorization**: `ADMIN` only
-- **Request Body** (all fields optional):
-```json
-{
-  "name": "Bole Premier Sports Arena",
-  "address": "Cameroon St, Addis Ababa",
-  "closing_time": "23:00:00"
-}
-```
-- **Response** (`200 OK`):
-```json
-{
-  "id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "name": "Bole Premier Sports Arena",
-  "address": "Cameroon St, Addis Ababa",
-  "timezone": "Africa/Addis_Ababa",
-  "opening_time": "06:00:00",
-  "closing_time": "23:00:00",
-  "is_active": true,
-  "created_at": "2026-11-14T01:00:00Z"
-}
-```
-
-### 5. Deactivate Venue
-- **Endpoint**: `DELETE /api/v1/venues/{venue_id}`
-- **Authorization**: `ADMIN` only
-- **Behavior**: Soft-deletes the venue (`is_active = FALSE`).
-- **Protection**: Rejects deactivation with `409 Conflict` if any court within the venue has active future reservations (`HELD` or `CONFIRMED` status with `end_at > now()`). Historical booking and reservation records are preserved.
-- **Response**: `204 No Content`
-
----
-
-## 🏸 Court Management Endpoints
-
-All court endpoints are prefixed with `/api/v1/courts`.
-
-### 1. Create Court
-- **Endpoint**: `POST /api/v1/courts`
-- **Authorization**: `ADMIN` only
-- **Validation**:
-  - `venue_id`: Associated venue UUID. Target venue must exist and must be active.
-  - `name`: Non-empty string (max 100 chars). Court name must be unique within the venue (case-insensitive).
-  - `sport_type`: Non-empty string (e.g., Tennis, Basketball, Squash, Padel).
-- **Request Body**:
-```json
-{
-  "venue_id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "name": "Center Court",
-  "sport_type": "Tennis"
-}
-```
-- **Response** (`201 Created`):
-```json
-{
-  "id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-  "venue_id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "name": "Center Court",
-  "sport_type": "Tennis",
-  "is_active": true,
-  "created_at": "2026-11-14T01:05:00Z"
-}
-```
-- **Errors**:
-  - `400 Bad Request`: If target venue is inactive.
-  - `404 Not Found`: If target venue does not exist.
-  - `409 Conflict`: If a court with the same name already exists in the venue.
-
-### 2. Get All Courts
-- **Endpoint**: `GET /api/v1/courts`
-- **Authorization**: `ADMIN`, `STAFF`, `MEMBER`
-- **Optional Query Filters**:
-  - `venue_id` (UUID): Filter by associated venue.
-  - `sport_type` (str): Filter by sport type (case-insensitive).
-  - `active_only` (bool, default `true`): Staff/Admin can view inactive courts when set to `false`.
-- **Response** (`200 OK`):
-```json
-[
-  {
-    "id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-    "venue_id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-    "name": "Center Court",
-    "sport_type": "Tennis",
-    "is_active": true,
-    "created_at": "2026-11-14T01:05:00Z"
-  }
-]
-```
-
-### 3. Get Court by ID
-- **Endpoint**: `GET /api/v1/courts/{court_id}`
-- **Authorization**: `ADMIN`, `STAFF`, `MEMBER`
-- **Description**: Returns court details along with its associated venue object.
-- **Response** (`200 OK`):
-```json
-{
-  "id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-  "venue_id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "name": "Center Court",
-  "sport_type": "Tennis",
-  "is_active": true,
-  "created_at": "2026-11-14T01:05:00Z",
-  "venue": {
-    "id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-    "name": "Bole Sports Club",
-    "address": "Bole Medhanialem, Addis Ababa",
-    "timezone": "Africa/Addis_Ababa",
-    "opening_time": "06:00:00",
-    "closing_time": "22:00:00",
-    "is_active": true,
-    "created_at": "2026-11-14T01:00:00Z"
-  }
-}
-```
-- **Error**: `404 Not Found` if court does not exist or if inactive court is queried by a Member.
-
-### 4. Update Court
-- **Endpoint**: `PATCH /api/v1/courts/{court_id}`
-- **Authorization**: `ADMIN` only
-- **Validation**:
-  - If `venue_id` is changed, the new venue must exist and must be active.
-  - If `name` or `venue_id` is updated, court name must remain unique in the target venue.
-- **Request Body** (all fields optional):
-```json
-{
-  "name": "Court 1 - Covered",
-  "sport_type": "Tennis",
-  "venue_id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11"
-}
-```
-- **Response** (`200 OK`):
-```json
-{
-  "id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-  "venue_id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "name": "Court 1 - Covered",
-  "sport_type": "Tennis",
-  "is_active": true,
-  "created_at": "2026-11-14T01:05:00Z"
-}
-```
-
-### 5. Deactivate Court
-- **Endpoint**: `DELETE /api/v1/courts/{court_id}`
-- **Authorization**: `ADMIN` only
-- **Behavior**: Soft-deletes the court (`is_active = FALSE`).
-- **Protection**: Rejects deactivation with `409 Conflict` if the court has active future reservations (`HELD` or `CONFIRMED` status with `end_at > now()`).
-- **Response**: `204 No Content`
-
----
-
-## 📅 Court Availability Management
-
-Check whether a court is available for a requested date and time interval, including peak/off-peak pricing calculations, operating hours verification, hold expiration synchronization, and conflict detection.
-
-### Check Court Availability
-- **Endpoints**:
-  - `GET /courts/{court_id}/availability`
-  - `GET /api/v1/courts/{court_id}/availability`
-- **Authorization**: Public / Member
-- **Interval Convention**: `[start_at, end_at)` (half-open, adjacent bookings are allowed).
-
-#### Query Parameters
-| Parameter | Type | Required | Description | Example |
-|---|---|:---:|---|---|
-| `start_at` | string (ISO 8601 with timezone) | Yes | Requested reservation start timestamp | `2026-11-20T09:00:00+03:00` |
-| `end_at` | string (ISO 8601 with timezone) | Yes | Requested reservation end timestamp | `2026-11-20T10:00:00+03:00` |
-
-#### Example Request
-```http
-GET /courts/f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22/availability?start_at=2026-11-20T09:00:00%2B03:00&end_at=2026-11-20T10:00:00%2B03:00 HTTP/1.1
-Host: localhost:8000
-```
-
-#### Example Successful Response (`200 OK` - Available)
-```json
-{
-  "court_id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-  "venue_id": "e4b6c310-9c0b-4ef8-bb6d-6bb9bd380a11",
-  "available": true,
-  "requested_interval": {
-    "start_at": "2026-11-20T09:00:00+03:00",
-    "end_at": "2026-11-20T10:00:00+03:00"
-  },
-  "pricing": {
-    "currency": "ETB",
-    "total_price": 500.00,
-    "segments": [
-      {
-        "pricing_type": "OFF_PEAK",
-        "start_at": "2026-11-20T09:00:00+03:00",
-        "end_at": "2026-11-20T10:00:00+03:00",
-        "hourly_rate": 500.00,
-        "subtotal": 500.00
-      }
-    ]
-  },
-  "message": "Court is available for the requested time."
-}
-```
-
-#### Example Unavailable Responses (`200 OK` - Unavailable)
-When the court is already reserved:
-```json
-{
-  "court_id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-  "available": false,
-  "message": "Court is already reserved for the requested time."
-}
-```
-When the requested time is outside venue operating hours:
-```json
-{
-  "court_id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-  "available": false,
-  "message": "Requested time falls outside venue operating hours."
-}
-```
-When the court or venue is inactive:
-```json
-{
-  "court_id": "f5c7d421-0d1c-5fa9-cc7e-7cc0ce491b22",
-  "available": false,
-  "message": "Court is inactive."
-}
-```
-
-#### Error Responses
-- **`400 Bad Request`**: Invalid date/time range:
-  - `End time must be later than start time` (when `end_at <= start_at`).
-  - `Reservation start time must be in the future` (when `start_at <= now()`).
-- **`404 Not Found`**:
-  - `Court not found` (when `court_id` does not exist).
-- **`422 Unprocessable Content`**: Invalid query parameters or unsupported booking interval:
-  - `Missing timezone information` (when timestamps lack timezone offset).
-  - `No valid pricing rule found for the requested court and time interval` (when pricing rules are missing or expired).
-  - `Venue operating schedule is unsupported` (when overnight operating schedule `opening_time >= closing_time` is configured).
-
----
-
-## ⚠️ HTTP Status Code Mapping
-
-| Status Code | Meaning | Example Scenario |
+| Table | Model (`Backend/app/models/`) | Purpose |
 |---|---|---|
-| `200 OK` | Successful retrieval or update | Venue or court details returned / updated |
-| `201 Created` | Successful creation | New venue or court created |
-| `204 No Content` | Successful deactivation | Venue or court soft-deleted |
-| `400 Bad Request` | Invalid input or business logic violation | Target venue is inactive; opening_time >= closing_time |
-| `401 Unauthorized` | Missing or invalid authentication token | No Bearer token provided or token expired |
-| `403 Forbidden` | Insufficient permissions | Member or Staff attempting to create/modify venues or courts |
-| `404 Not Found` | Resource not found | Invalid venue_id or court_id |
-| `409 Conflict` | Conflicting or duplicate resource | Duplicate court name in venue; active future reservations exist |
-| `422 Unprocessable` | Schema validation error | Malformed UUID; invalid IANA timezone; empty string |
-| `500 Server Error` | Unexpected internal server error | Internal uncaught database error |
+| `users` | `User` | Member, staff, and admin accounts (`role`, `is_active`, `password_hash`) |
+| `venues` | `Venue` | Physical clubs with IANA `timezone` (default `Africa/Addis_Ababa`), `opening_time`, `closing_time`, `is_active` |
+| `courts` | `Court` | Individual courts belonging to a venue (`unique(venue_id, name)`, `sport_type`, `is_active`) |
+| `pricing_rules` | `PricingRule` | Peak/off-peak hourly rates per court, time window, optional `day_of_week`, and effective date range |
+| `reservations` | `Reservation` | Central occupancy ledger (`HELD`, `CONFIRMED`, `EXPIRED`, `CANCELLED`) used for availability & member limit counting |
+| `holds` | `Hold` | Temporary court locks (`ACTIVE`, `HELD`, `CONFIRMED`, `EXPIRED`, `CANCELLED`) with `expires_at` and optional `idempotency_key` |
+| `bookings` | `Booking` | Confirmed reservations (`CONFIRMED`, `CANCELLED`) storing immutable `total_price` and `currency` snapshots |
+| `payments` | `Payment` | Payment attempts (`PENDING`, `PROCESSING`, `SUCCESS`, `FAILED`, `REFUND_PENDING`, `REFUNDED`) linked exclusively to either `hold_id` or `booking_id` |
+| `refunds` | `Refund` | Cancellation refund ledger (`PENDING`, `PROCESSING`, `SUCCESS`, `FAILED`) with unique `idempotency_key` |
+| `recurring_series` | `RecurringSeries` | Weekly recurring schedule definitions (`day_of_week`, time range, date range, `status`) |
+| `booking_occurrences` | `BookingOccurrence` | Links a confirmed `Booking` to a specific `occurrence_date` in a `RecurringSeries` |
+| `idempotency_records` | `IdempotencyRecord` | Request-level idempotency store (`unique(user_id, idempotency_key)` + SHA-256 `request_hash`) |
 
----
+### Double-Booking Prevention
 
-## 🧪 Running the Tests
+Double-booking is prevented by both application-level locking and PostgreSQL database constraints using half-open intervals `[start, end)` (adjacent back-to-back bookings are permitted):
 
-The test suite runs against an isolated PostgreSQL test database (`court_booking_service_test_db`) using a non-destructive transaction savepoint rollback mechanism. Every individual test executes within its own savepoint and rolls back immediately upon completion, guaranteeing that no test data is ever persisted.
+1. **PostgreSQL GiST Exclusion Constraints** (`btree_gist`):
+   - `holds`: `EXCLUDE USING gist (court_id WITH =, tstzrange(start_time, end_time, '[)') WITH &&) WHERE (status = 'ACTIVE')`
+   - `bookings`: `EXCLUDE USING gist (court_id WITH =, tstzrange(start_at, end_at, '[)') WITH &&) WHERE (status = 'CONFIRMED')`
+2. **Row-Level Serialization**: Hold creation, confirmation, and recurring series creation acquire `SELECT ... FOR UPDATE` on the target `courts` row, expire stale holds for that court (`HoldRepository.expire_stale_holds`), and re-check overlapping holds/bookings before inserting.
 
-### Run All Tests
-```bash
-cd Backend
-.venv/bin/pytest
-```
+### Member Booking Limit (Max 3)
 
-### Run Tests with Verbose Output
-```bash
-cd Backend
-.venv/bin/pytest -v
-```
-
-### Run Venue Tests Only
-```bash
-cd Backend
-.venv/bin/pytest tests/unit/test_venue.py -v
-```
-
-### Run Court Tests Only
-```bash
-cd Backend
-.venv/bin/pytest tests/unit/test_court.py -v
-```
-
-### Run Court Availability Tests Only
-```bash
-cd Backend
-.venv/bin/pytest tests/unit/test_availability.py -v
-```
-
-### Run Concurrency Tests Only
-```bash
-cd Backend
-.venv/bin/pytest tests/concurrency/ -v
-```
-
----
-
-## 📖 Interactive API Documentation
-
-When the FastAPI server is running:
-- **Swagger UI**: [http://localhost:8000/docs](http://localhost:8000/docs)
-- **ReDoc**: [http://localhost:8000/redoc](http://localhost:8000/redoc)
-- **OpenAPI JSON**: [http://localhost:8000/openapi.json](http://localhost:8000/openapi.json)
-
-
----
-
-# 🏷 Peak & Off-Peak Pricing Management (Module 1)
-
-The backend provides a complete configurable pricing management engine allowing administrators to define court prices based on the day of the week, time of day, and effective calendar dates.
-
-## Pricing Features & Capabilities
-
-- **Peak vs. Off-Peak Classification:** Classify court hours into `PEAK` or `OFF_PEAK`.
-- **Per-Court Custom Schedules:** Different courts can maintain completely independent pricing tiers.
-- **Day-of-Week Specificity:** Rules can target specific days (`0=Monday` to `6=Sunday`) or apply to all days (`null`). Day-specific rules override general rules.
-- **Overnight & Midnight-Crossing Schedules:** Pricing rules and booking requests that span across midnight (e.g., `22:00` to `06:00` or spanning from Sunday evening into Monday morning) are automatically split and mapped to their corresponding schedules.
-- **Venue Timezone Context:** All scheduling and boundary calculations are evaluated against the venue's configured IANA timezone (default `Africa/Addis_Ababa`).
-- **Precision Decimal Arithmetic:** All monetary rates and totals are computed using Python's `Decimal` with two-decimal-place rounding (`0.01`), eliminating floating-point errors.
-- **Immutable Price Snapshots:** Upon confirmation, the exact total price and currency are snapshotted onto the `bookings` record (`bookings.total_price`, `bookings.currency`). Future modifications or deactivations of pricing rules will never alter historical booking prices.
-- **Audit Preservation:** Rule deletions perform soft-deactivation (`is_active = False`) to preserve complete audit history.
-
-## Pricing Calculation Engine Workflow
-
-1. Retrieve all candidate active rules covering the local calendar dates of the requested interval.
-2. Identify boundary transition points:
-   - Requested start and end times in local venue time.
-   - Every midnight (`00:00:00`) between start and end dates.
-   - Rule start and end time boundaries falling within the booking window.
-3. For each continuous interval segment:
-   - Sample the midpoint datetime, determine the local calendar date and day of week.
-   - Match candidate rules.
-   - Disallow intervals with zero covering rules (HTTP `422 Unprocessable Content`).
-   - Disallow intervals with ambiguous conflicting rules (HTTP `422 Unprocessable Content`).
-   - Calculate segment duration in fractional hours and subtotal: `(hourly_rate * hours).quantize(Decimal("0.01"))`.
-4. Merge contiguous adjacent segments sharing identical pricing types and hourly rates.
-5. Aggregate segment subtotals into `total_price` and return a detailed `PricingBreakdown`.
-
----
-
-# 🛡 Member Booking Limit Enforcement (Module 2)
-
-To maintain fair facility access, each club member is restricted to a maximum of **THREE (3) active future bookings** at any given time.
-
-## Booking Count Rules
-
-### What Counts:
-1. **Confirmed Future Bookings:** Confirmed bookings whose `end_at` timestamp is in the future.
-2. **Active Temporary Holds:** Unexpired temporary holds (`status="HELD"`) whose `expires_at` timestamp is in the future.
-
-### What Does NOT Count:
-- **Expired Holds:** Holds whose expiration timestamp has elapsed. Stale holds are transitioned to `EXPIRED` before limit evaluation.
-- **Cancelled Bookings:** Any booking or hold marked `CANCELLED`.
-- **Completed Past Bookings:** Confirmed bookings whose `end_at` is in the past.
-- **Failed Booking Attempts:** Any rolled-back or uncompleted transactions.
-
-The central `reservations` table is the single source of truth for all active occupancy and lifecycle tracking.
-
-## Concurrency Protection & Locking Strategy
-
-To prevent race conditions where a member sends simultaneous requests to bypass the limit:
-1. **Per-Member Transaction Lock:** A member-specific lock is acquired immediately before checking active reservations:
-   - Row-level lock: `SELECT id FROM users WHERE id = :user_id FOR UPDATE`
-   - Transaction-scoped PostgreSQL advisory lock: `SELECT pg_advisory_xact_lock(:lock_id)`
-2. **Atomic Verification & Creation:**
-   - Outdated member holds are expired.
-   - Active reservations are counted.
-   - If count reaches or exceeds 3, HTTP `409 Conflict` is returned immediately.
-   - Court row is locked and checked for court-level double bookings.
-   - Reservation and hold records are created within the same atomic transaction.
-   - Commit releases both member and court locks.
-3. **Double-Count Prevention on Confirmation:** When confirming a hold, the hold's own reservation is excluded from the pre-check so it is not double-counted.
-
----
-
-# 📡 API Reference & Example Payloads
-
-## 1. Pricing Management Endpoints
-
-### Create Pricing Rule (Admin Only)
-- **Method / Endpoint:** `POST /pricing-rules` or `POST /api/v1/pricing-rules`
-- **Request Body:**
-```json
-{
-  "court_id": "8c6b45a0-6f78-43d9-9524-7667bf91d09e",
-  "pricing_type": "PEAK",
-  "start_time": "12:00:00",
-  "end_time": "18:00:00",
-  "day_of_week": 0,
-  "hourly_rate": "600.00",
-  "currency": "ETB",
-  "effective_from": "2026-01-01",
-  "effective_until": "2026-12-31"
-}
-```
-- **Response (`201 Created`):**
-```json
-{
-  "id": "e44d5671-5079-4592-802c-7b0bfe9873d1",
-  "court_id": "8c6b45a0-6f78-43d9-9524-7667bf91d09e",
-  "pricing_type": "PEAK",
-  "start_time": "12:00:00",
-  "end_time": "18:00:00",
-  "day_of_week": 0,
-  "hourly_rate": "600.00",
-  "currency": "ETB",
-  "effective_from": "2026-01-01",
-  "effective_until": "2026-12-31",
-  "is_active": true,
-  "created_at": "2026-11-18T20:00:00Z"
-}
-```
-
-### Preview Booking Pricing
-- **Method / Endpoint:** `POST /pricing/preview` or `POST /api/v1/pricing/preview`
-- **Request Body:**
-```json
-{
-  "court_id": "8c6b45a0-6f78-43d9-9524-7667bf91d09e",
-  "start_at": "2026-06-01T07:00:00Z",
-  "end_at": "2026-06-01T11:00:00Z"
-}
-```
-- **Response (`200 OK`):**
-```json
-{
-  "currency": "ETB",
-  "total_price": "1800.00",
-  "segments": [
-    {
-      "pricing_type": "OFF_PEAK",
-      "start_at": "2026-06-01T07:00:00Z",
-      "end_at": "2026-06-01T09:00:00Z",
-      "hourly_rate": "300.00",
-      "subtotal": "600.00"
-    },
-    {
-      "pricing_type": "PEAK",
-      "start_at": "2026-06-01T09:00:00Z",
-      "end_at": "2026-06-01T11:00:00Z",
-      "hourly_rate": "600.00",
-      "subtotal": "1200.00"
+Each member is limited to **`MAX_ACTIVE_FUTURE_BOOKINGS = 3`** active future bookings at any time (`Backend/app/services/booking_limit_service.py`):
+- **Counts toward the limit:** `Reservation` rows with `status = 'HELD'` and `expires_at > now()`, or `status = 'CONFIRMED'` and `end_at > now()`.
+- **Excluded:** Expired holds (lazily transitioned to `EXPIRED` before evaluation), `CANCELLED` reservations, and completed past bookings (`end_at <= now()`).
+- **Concurrency lock:** Before evaluating the limit, `BookingLimitService.acquire_member_lock` acquires a row lock (`SELECT id FROM users WHERE id = :user_id FOR UPDATE`) and a transaction-scoped advisory lock (`SELECT pg_advisory_xact_lock(:lock_id)`).
+- **Confirmation exclusion:** Confirming an existing hold excludes that hold's own `reservation_id` so it is not double-counted.
+- **Error format (`409 Conflict`):** Raises `BookingLimitExceededException`:
+  ```json
+  {
+    "success": false,
+    "message": "You have reached the maximum limit of 3 active future bookings.",
+    "detail": "You have reached the maximum limit of 3 active future bookings.",
+    "data": {
+      "booking_limit": 3,
+      "active_bookings": 3,
+      "remaining_bookings": 0
     }
-  ]
-}
-```
+  }
+  ```
 
-### Retrieve Pricing Rules
-- `GET /pricing-rules?court_id={id}&active_only=true`
-- `GET /pricing-rules/{id}`
-- `GET /courts/{court_id}/pricing-rules`
+### Idempotency & Transaction Safety
 
-### Update Pricing Rule (Admin Only)
-- **Method / Endpoint:** `PUT /pricing-rules/{id}`
-- **Request Body:**
-```json
-{
-  "hourly_rate": "750.00",
-  "pricing_type": "PEAK"
-}
-```
+- **Hold Creation (`POST /holds`):** Checks `(user_id, idempotency_key)` on `holds`. Reusing a key with identical `(court_id, start_time, end_time)` returns the existing hold; reusing it with different parameters returns `409 Conflict`.
+- **Hold Confirmation (`POST /holds/{id}/confirm`):** Stores a SHA-256 request hash in `idempotency_records`. Retries return the existing `Booking` without re-charging; conflicting key reuse returns `409 Conflict`. Already-confirmed holds also return their existing `Booking`.
+- **Booking Cancellation (`POST /bookings/{id}/cancel`):** Uses `idempotency_records` and locks the `bookings` row (`SELECT ... FOR UPDATE`). Cancellation commits the `CANCELLED` booking/reservation and `PENDING` refund *before* calling the external payment provider, so provider outages never roll back slot release.
+- **Refund Idempotency:** `refunds` enforces a unique `idempotency_key` (`refund-booking-{booking.id}-{payment.id}`) and a partial unique index preventing more than one `SUCCESS` refund per `(booking_id, payment_id)`.
+- **All-or-Nothing Recurring Series:** Creating a recurring series wraps `RecurringSeries`, `Reservation`, and `Hold` creation in one database transaction; any conflict rolls back the entire series.
 
-### Delete/Deactivate Pricing Rule (Admin Only)
-- **Method / Endpoint:** `DELETE /pricing-rules/{id}`
-- **Response (`200 OK`):**
-```json
-{
-  "message": "Pricing rule deleted successfully"
-}
+---
+
+## Modules & API Reference
+
+> **Router Prefix Note:** In `Backend/app/main.py`, most domain routers are mounted both at the root path (e.g. `/holds`, `/bookings`, `/payments`, `/pricing-rules`, `/recurring-bookings`, `/members`, `/staff`) and under `/api/v1/...`. Auth (`/api/v1/auth`) and Venues (`/api/v1/venues`) are mounted under `/api/v1` only; Courts is mounted at `/api/v1/courts`, with availability also mounted at `/courts/{court_id}/availability`.
+
+### 1. Authentication (`/api/v1/auth`)
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/api/v1/auth/register` | Public | Register a new `MEMBER` (`full_name`, `email`, `password`). Returns `201` with `{user, token}`. (Also aliased at `/api/v1/auth/signup`). |
+| `POST` | `/api/v1/auth/login` | Public | Authenticate with `email` and `password`. Rejects inactive users (`401`). Returns `{user, token}`. |
+| `POST` | `/api/v1/auth/logout` | Bearer | Stateless logout acknowledgment returning the current user. |
+| `GET` | `/api/v1/auth/me` | Bearer | Returns `{"user": {id, full_name, email, role}}`. |
+| `GET` | `/api/v1/auth/staff/me` | `STAFF` | Returns `UserPublic` for an authenticated staff user. |
+
+### 2. Venues (`/api/v1/venues`)
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/api/v1/venues` | `ADMIN`, `STAFF` | Create a venue (`name`, optional `address`, valid IANA `timezone`, `opening_time < closing_time`). Returns `201`. |
+| `GET` | `/api/v1/venues` | Bearer | List venues. Query `active_only` (bool, default `true`); `MEMBER` always sees active only. |
+| `GET` | `/api/v1/venues/{venue_id}` | Bearer | Retrieve a venue by UUID (`404` if missing or inactive for `MEMBER`). |
+| `PATCH` | `/api/v1/venues/{venue_id}` | `ADMIN` | Partially update venue details (`opening_time < closing_time` enforced). |
+| `DELETE` | `/api/v1/venues/{venue_id}` | `ADMIN` | Soft-deactivate venue (`is_active = false`). Rejects with `409 Conflict` if any court has active future reservations (`HELD` or `CONFIRMED` with `end_at > now()`). Returns `204`. |
+
+### 3. Courts & Availability (`/api/v1/courts`, `/courts`)
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/api/v1/courts` | `ADMIN` | Create a court (`venue_id`, `name`, `sport_type`). Venue must exist (`404`) and be active (`400`); name must be unique per venue (`409`). |
+| `GET` | `/api/v1/courts` | Bearer | List courts with optional filters `venue_id`, `sport_type` (case-insensitive), `active_only`. |
+| `GET` | `/api/v1/courts/{court_id}` | Bearer | Retrieve court details including nested `venue`. |
+| `PATCH` | `/api/v1/courts/{court_id}` | `ADMIN` | Update court name, sport type, active status, or move to another active venue. |
+| `DELETE` | `/api/v1/courts/{court_id}` | `ADMIN` | Soft-deactivate court (`is_active = false`). Rejects with `409 Conflict` if active future reservations exist. Returns `204`. |
+| `GET` | `/courts/{court_id}/availability` <br> `/api/v1/courts/{court_id}/availability` | Public | Check availability for timezone-aware query params `start_at` and `end_at`. |
+
+**Availability Check Behavior:**
+1. Validates court exists (`404`), is active, and its venue is active (returns `200` with `available: false` if inactive).
+2. Validates `end_at > start_at` and `start_at > now()` (`400`), and timezone presence (`422`).
+3. Evaluates interval in the venue's local IANA timezone; rejects overnight/cross-day intervals or times outside `[opening_time, closing_time]` (`available: false`).
+4. Runs `cleanup_expired_holds(db, court_id=court_id)` and commits before checking overlapping `Reservation`, `Booking`, or `Hold` rows.
+5. Calculates and returns `PricingBreakdown` when `available: true`.
+
+### 4. Peak & Off-Peak Pricing (`/pricing-rules`, `/pricing/preview`)
+
+All pricing endpoints are mounted at both `/...` and `/api/v1/...`:
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/pricing-rules` | `ADMIN` | Create a `PEAK` or `OFF_PEAK` rule (`court_id`, `start_time`, `end_time`, optional `day_of_week` `0..6`, `hourly_rate > 0`, 3-letter `currency`, `effective_from`, optional `effective_until`). Rejects overlapping rules (`409`). |
+| `GET` | `/pricing-rules` | Bearer | List rules with optional `court_id`, `active_only`, and `effective_date` filters. |
+| `GET` | `/pricing-rules/{rule_id}` | Bearer | Get a single pricing rule (`404` if not found). |
+| `GET` | `/courts/{court_id}/pricing-rules` | Bearer | List pricing rules for a specific court. |
+| `PUT` | `/pricing-rules/{rule_id}` | `ADMIN` | Update a pricing rule (`409` if updated schedule conflicts with another active rule). |
+| `DELETE` | `/pricing-rules/{rule_id}` | `ADMIN` | Soft-deactivate a pricing rule (`is_active = false`) to preserve audit history. |
+| `POST` | `/pricing/preview` | Bearer | Calculate a `PricingBreakdown` (`currency`, `total_price`, `segments`) for `{court_id, start_at, end_at}`. |
+
+**Pricing Calculation Engine (`Backend/app/services/pricing_service.py`):**
+- Evaluates local dates, times, and weekdays in the venue's IANA timezone.
+- Supports **overnight rules** (`start_time > end_time`, e.g. `22:00:00` to `06:00:00`) and intervals crossing midnight.
+- Splits the requested window at midnight and rule boundaries, samples segment midpoints, prefers day-specific rules (`day_of_week != null`) over general rules (`day_of_week == null`), and rejects uncovered or ambiguous intervals with `422 Unprocessable Content`.
+- Computes subtotals with `Decimal` arithmetic quantized to `0.01`, merges adjacent segments with identical `(pricing_type, hourly_rate)`, and snapshots `total_price` and `currency` onto `Booking` upon confirmation.
+
+### 5. Temporary Holds & Confirmation (`/holds`)
+
+Mounted at `/holds` and `/api/v1/holds`:
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/holds` | Bearer | Create a temporary hold (`{court_id, start_time, end_time, idempotency_key?}`). Also accepts `Idempotency-Key` header. Enforces 3-booking limit and court locks. Returns `201`. |
+| `GET` | `/holds/{hold_id}` | Bearer (Owner) | Retrieve hold details. Automatically transitions expired holds (`expires_at <= now`) to `EXPIRED`. |
+| `POST` | `/holds/{hold_id}/confirm` | Bearer (Owner) | Atomically confirms hold + processes payment + creates `Booking` (and `BookingOccurrence` if part of a recurring series). Supports `Idempotency-Key` header. |
+| `DELETE` | `/holds/{hold_id}` | Bearer (Owner) | Cancel an `ACTIVE` unexpired hold and set its reservation to `CANCELLED`. |
+
+**Hold Confirmation Flow (`HoldService.confirm_hold`):**
+1. Validates idempotency key (`idempotency_records`), ownership (`403`), and active/unexpired hold status (`400` if cancelled/expired).
+2. Acquires member lock, court lock, and hold `SELECT ... FOR UPDATE`.
+3. Re-checks booking limit (excluding `hold.reservation_id`) and court booking conflicts (`409`).
+4. Calculates price snapshot (if court has pricing rules; otherwise `0.00` `ETB`).
+5. Processes or reconciles payment via `BasePaymentProvider` (`initiate_payment` + `verify_payment`), or records a `FREE` payment when `total_price == 0.00`.
+6. Marks hold and reservation `CONFIRMED`, inserts `Booking`, transfers `payment.booking_id` (clearing `payment.hold_id`), links any matching `RecurringSeries` occurrence, and saves the idempotency record.
+
+### 6. Bookings & Cancellations / Refunds (`/bookings`)
+
+Mounted at `/bookings` and `/api/v1/bookings`:
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/bookings` | Bearer | List all bookings belonging to the authenticated user (ordered by `start_at` descending). |
+| `GET` | `/bookings/{booking_id}` | Bearer (Owner / `STAFF` / `ADMIN`) | Retrieve booking details including attached payment. |
+| `POST` | `/bookings/{booking_id}/cancel` | Bearer (Owner / `STAFF` / `ADMIN`) | Cancel a `CONFIRMED` future booking and initiate a refund if eligible. Supports `Idempotency-Key` header. |
+| `GET` | `/bookings/{booking_id}/refund` | Bearer (Owner / `STAFF` / `ADMIN`) | View refund eligibility, status, amount, and provider refund ID for a booking. |
+| `POST` | `/bookings/{booking_id}/refund/retry` | Bearer (Owner / `STAFF` / `ADMIN`) | Retry a `PENDING` or `FAILED` refund for a cancelled booking. |
+
+**Cancellation & Refund Policy (`Backend/app/services/refund_service.py`):**
+- Cancelling an already-cancelled or already-started (`now >= start_at`) booking returns `409 Conflict`.
+- **At least 24 hours before `start_at` (`start_at - now >= timedelta(hours=24)`):** Eligible for **100% refund**.
+- **Less than 24 hours before `start_at`:** **0% refund** (`refund.eligible = false`, `refund.amount = 0.00`).
+- Cancellation commits the `CANCELLED` booking/reservation and `PENDING` refund first, then invokes the payment provider outside the DB lock so a provider failure marks the refund `FAILED` (retryable via `/refund/retry` or `RefundService.process_pending_refunds`) without leaving the slot blocked.
+
+### 7. Member Booking Limits (`/members`)
+
+Mounted at `/members` and `/api/v1/members`:
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/members/me/booking-limit` | Bearer | Returns `{booking_limit: 3, active_bookings, remaining_bookings, active_reservations}` after expiring stale holds for the member. |
+
+### 8. Payments & Webhooks (`/payments`)
+
+Mounted at `/payments` and `/api/v1/payments`:
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/payments/{payment_id}` | Bearer (Owner / `STAFF` / `ADMIN`) | Retrieve a payment by UUID. Ownership checked via linked `booking` or `hold`. |
+| `GET` | `/payments/reference/{payment_reference}` | Bearer (Owner / `STAFF` / `ADMIN`) | Retrieve a payment by its unique `payment_reference` (e.g. `PAY-...`). |
+| `POST` | `/payments/webhook` | Signature Verified | Receives asynchronous provider callbacks (`PaymentWebhookPayload`). Rejects missing/`"invalid_sig"` signatures (`401`), looks up the payment, verifies status server-to-server via `provider.verify_payment(...)`, and updates payment status safely. |
+
+### 9. Weekly Recurring Bookings (`/recurring-bookings`)
+
+Mounted at root and `/api/v1`:
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `POST` | `/recurring-bookings` <br> (`/recurring-series` hidden alias) | Bearer | Create a weekly recurring series (`{court_id, day_of_week, start_time, end_time, recurrence_start_date, recurrence_end_date}`). Returns `201` with `RecurringSeriesDetailResponse`. |
+| `GET` | `/recurring-bookings` <br> (`/recurring-series` hidden alias) | Bearer | List all recurring series and per-occurrence details for the authenticated member. |
+| `GET` | `/recurring-bookings/{series_id}` <br> (`/recurring-series/{series_id}` hidden alias) | Bearer (Owner / `STAFF` / `ADMIN`) | Retrieve a single recurring series and its occurrences. |
+| `POST` | `/recurring-bookings/{series_id}/occurrences/{occurrence_id}/cancel` | Bearer (Owner / `STAFF` / `ADMIN`) | Cancel a single occurrence (cancels confirmed `Booking` using 24h refund policy, or cancels unconfirmed `Hold`). |
+| `DELETE` | `/recurring-occurrences/{occurrence_id}` | Bearer (Owner / `STAFF` / `ADMIN`) | Legacy hidden alias for cancelling an individual occurrence. |
+| `POST` | `/recurring-bookings/{series_id}/cancel` | Bearer (Owner / `STAFF` / `ADMIN`) | Cancel the series and all remaining future holds/bookings; past occurrences remain untouched. |
+
+**Recurring Booking Policy:**
+- Validates that the court and venue are active, `start_time < end_time`, `recurrence_end_date >= recurrence_start_date`, venue operating schedule is non-overnight, and requested times fall within venue operating hours.
+- Generates weekly dates matching `day_of_week` (`0=Monday .. 6=Sunday`) and requires all occurrences to be in the future.
+- **All-or-nothing atomicity:** Enforces the 3-booking member limit across `current_active + len(occurrences)` and checks availability for every date; if any occurrence fails or conflicts, the entire transaction rolls back with zero orphaned records.
+- Occurrences start as temporary `Hold`s (`idempotency_key` tagged with `recurring:{series.id}:{date}`) and become `BookingOccurrence` records when each hold is confirmed via `POST /holds/{hold_id}/confirm`.
+
+### 10. Staff Utilization Reports (`/staff/reports`)
+
+Mounted at `/staff/reports` and `/api/v1/staff/reports`:
+
+| Method | Endpoint | Auth | Description |
+|---|---|---|---|
+| `GET` | `/staff/reports/utilization` | `STAFF`, `ADMIN` | Compute weekly court utilization across active courts and active venues. |
+
+**Query Parameters:**
+- `venue_id` (UUID, optional): Filter by venue (`404` if venue does not exist).
+- `court_id` (UUID, optional): Filter by court (`404` if missing; `400` if court does not belong to `venue_id`).
+- `start_date` / `end_date` (date, optional): Date range inclusive. Defaults to Monday–Sunday of the current week (in the target venue's timezone, or UTC when unfiltered). Supplying only one bound defaults to a 7-day window; `end_date < start_date` returns `400`.
+
+**Calculation Rules (`Backend/app/services/utilization_service.py`):**
+- Computes daily UTC operating windows from `[opening_time, closing_time]` in each venue's IANA timezone (accurately handling DST transitions).
+- Counts only `CONFIRMED` bookings clipped to operating windows; `CANCELLED` and `EXPIRED` bookings are excluded, and each booking ID is counted once.
+- Formula: $\text{Utilization Percentage} = \frac{\text{Confirmed Booked Hours}}{\text{Total Operating Hours}} \times 100$ (rounded with `Decimal` `ROUND_HALF_UP` to 2 decimal places).
+- Active unexpired holds (`ACTIVE` / `HELD` with `expires_at > now`) are reported separately via `active_holds_count` and `active_hold_hours` and do not inflate utilization.
+
+---
+
+## Payment Provider Abstraction
+
+Located in `Backend/app/providers/`:
+- `base.py` defines `BasePaymentProvider` (`provider_name`, `initiate_payment`, `verify_payment`, `refund_payment`), `PaymentResult`, and `RefundResult`.
+- `mock_payment_provider.py` implements `MockPaymentProvider` (`provider_name = "MOCK"`) for local development and automated testing. It supports deterministic test controls (`set_next_payment_outcome`, `set_next_refund_outcome`, `set_transaction_status`, `should_return_invalid_response`, `simulate_duplicate_refund_error`, and `reset`) and caches idempotent refund responses without communicating with external gateways.
+
+---
+
+## Hold Expiration Worker
+
+`Backend/app/workers/hold_expiration.py` provides `cleanup_expired_holds(db: Session, court_id: UUID | None = None) -> int`, which delegates to `HoldRepository.expire_stale_holds`.
+
+By design, hold expiration does not depend exclusively on an external cron/worker process: availability checks, hold lookups, hold creation, booking limit evaluations, and recurring booking creation all expire stale holds transactionally on demand.
+
+---
+
+## Testing & Code Quality
+
+The test suite in `Backend/tests/` runs against an isolated PostgreSQL test database (`TEST_DATABASE_URL`, default `court_booking_service_test_db`) using transaction savepoint rollbacks in `Backend/tests/conftest.py` so test data is never persisted.
+
+### Test Organization
+- `tests/unit/` (18 files): Auth, JWT, passwords, RBAC, dev seeding, venues, courts, availability, pricing, booking limits, holds, payments, cancellations/refunds, and recurring bookings.
+- `tests/integration/` (12 files): End-to-end API tests across all routers and PostgreSQL constraints.
+- `tests/concurrency/` (5 files): Multi-threaded race-condition tests for availability, booking limits, confirmation, cancellation, and recurring bookings.
+- `tests/transactions/` (2 files): Atomicity and rollback verification for bookings and recurring series.
+
+### Common Commands
+
+```bash
+cd Backend
+
+# Run all tests
+.venv/bin/pytest
+
+# Run by suite
+.venv/bin/pytest tests/unit/ -v
+.venv/bin/pytest tests/integration/ -v
+.venv/bin/pytest tests/concurrency/ -v
+.venv/bin/pytest tests/transactions/ -v
+
+# Linting & Type Checking
+.venv/bin/ruff check .
+.venv/bin/mypy app
 ```
 
 ---
 
-## 2. Member Booking Limit Endpoints
+## Interactive API Documentation
 
-### Get Member Booking Limit Status
-- **Method / Endpoint:** `GET /members/me/booking-limit` or `GET /api/v1/members/me/booking-limit`
-- **Headers:** `Authorization: Bearer <token>`
-- **Response (`200 OK`):**
-```json
-{
-  "success": true,
-  "data": {
-    "booking_limit": 3,
-    "active_bookings": 2,
-    "remaining_bookings": 1,
-    "active_reservations": [
-      {
-        "id": "2b9da137-7097-4b67-93c6-e91845187768",
-        "court_id": "8c6b45a0-6f78-43d9-9524-7667bf91d09e",
-        "start_at": "2026-11-20T10:00:00Z",
-        "end_at": "2026-11-20T11:00:00Z",
-        "status": "CONFIRMED",
-        "expires_at": null
-      },
-      {
-        "id": "e98e2170-07bf-44e2-89dc-5f0ab22be269",
-        "court_id": "8c6b45a0-6f78-43d9-9524-7667bf91d09e",
-        "start_at": "2026-11-21T14:00:00Z",
-        "end_at": "2026-11-21T15:00:00Z",
-        "status": "HELD",
-        "expires_at": "2026-11-18T20:45:00Z"
-      }
-    ]
-  }
-}
-```
-
-### Limit Exceeded Response (`409 Conflict`)
-When a member attempts to create a hold or booking while having 3 active reservations:
-```json
-{
-  "success": false,
-  "message": "You have reached the maximum limit of 3 active future bookings.",
-  "data": {
-    "booking_limit": 3,
-    "active_bookings": 3,
-    "remaining_bookings": 0
-  }
-}
-```
-
-### Create Recurring Series (Member Limit Enforced)
-- **Method / Endpoint:** `POST /recurring-series` or `POST /api/v1/recurring-series`
-- **Request Body:**
-```json
-{
-  "court_id": "8c6b45a0-6f78-43d9-9524-7667bf91d09e",
-  "day_of_week": 2,
-  "start_time": "14:00:00",
-  "end_time": "15:00:00",
-  "recurrence_start_date": "2026-12-01",
-  "recurrence_end_date": "2026-12-15"
-}
-```
-If the requested occurrences plus existing active reservations exceed 3, the transaction rejects with `409 Conflict` leaving no orphaned records.
+When the FastAPI server is running, OpenAPI documentation is served automatically at:
+- **Swagger UI:** `http://localhost:8000/docs`
+- **ReDoc:** `http://localhost:8000/redoc`
+- **OpenAPI JSON:** `http://localhost:8000/openapi.json`
